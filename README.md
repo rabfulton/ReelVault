@@ -2,6 +2,8 @@
 
 A native GTK3 application for browsing and launching your local film collection. Requires a TMDB API key to fetch film details.
 
+> **Looking for a Qt 6 version?** Check out [ReelVault Qt](https://github.com/rabfulton/reelvault-qt) (also on the AUR as [`reelvault-qt`](https://aur.archlinux.org/packages/reelvault-qt)), which uses the exact same database and settings format.
+
 ![ReelVault screenshot](screenshots/screenshot.png)
 
 ## Features
@@ -56,19 +58,20 @@ such as `en-US`, `es-ES`, or `fr-FR`. If left blank, ReelVault defaults to
 
 ## Advanced Search
 
-The search bar supports simple `key:value` tokens:
+The search bar supports `key:value` tokens (prefix any token with `-` to exclude it) combined with plain text:
 
-- `actor: Nick` or `cast:nick` (search cast/actors)
-- `plot: kidnapping` (search plot/overview text)
-- `title: dune` (search title explicitly)
-
-You can combine tokens and plain text. Plain text searches the title.
+- **Title & Plot:** `title:dune`, `plot:"time travel"`, plain text searches the title
+- **Year & Decade:** `year:1999`, `year:1990-1999`, `year:>=2015`, `year:<1980`, `year:90s`, `decade:80s`, `decade:1990s`
+- **People & Genres:** `actor:"Jason Momoa"` (or `cast:`), `director:"Denis Villeneuve"`, `genre:sci-fi`, `genre:comedy`
+- **Rating & Runtime:** `rating:>=8`, `rating:8+`, `rating:7-8.5`, `runtime:<90`, `runtime:<=1h45m`, `runtime:90-120`
+- **Library Management:** `type:movie` / `type:tv`, `status:unmatched` / `status:matched` / `status:manual` (or `is:unmatched`, `is:tv`), `path:4k` (or `file:`), `imdb:tt0133093`, `tmdb:326`
 
 Examples:
 ```text
 actor:"Jason Momoa" dune
-plot:"time travel"
-title: alien
+director:villeneuve decade:2010s rating:>=7.5
+genre:sci-fi runtime:<2h -type:tv
+status:unmatched path:Series
 ```
 
 ## Building From Source
@@ -106,10 +109,3 @@ make
 ## License
 
 MIT
-
-## Other Useful Projects
-
-- A lightweight speech to text implementation [Auriscribe](https://github.com/rabfulton/Auriscribe)
-- A full featured AI application [ChatGTK](https://github.com/rabfulton/ChatGTK)
-- A Markdown notes application for your system tray [TrayMD](https://github.com/rabfulton/TrayMD)
-- Try my AI panel plugin for XFCE [XFCE Ask](https://github.com/rabfulton/xfce-ask)

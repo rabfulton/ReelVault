@@ -79,13 +79,46 @@ struct _Film {
 
 /* Filter state */
 struct _FilterState {
-  gchar *genre;
+  gchar *genre; /* Dropdown genre */
+  GPtrArray *include_genres;
+  GPtrArray *exclude_genres;
+
   gint year_from;
   gint year_to;
-  gchar *actor;
-  gchar *director;
+  gint exclude_year_from;
+  gint exclude_year_to;
+
+  GPtrArray *actors;
+  GPtrArray *exclude_actors;
+  GPtrArray *directors;
+  GPtrArray *exclude_directors;
+
   gchar *search_text;
+  GPtrArray *exclude_titles;
   gchar *plot_text;
+  GPtrArray *exclude_plots;
+
+  gdouble rating_min;
+  gboolean rating_min_exclusive;
+  gdouble rating_max;
+  gboolean rating_max_exclusive;
+
+  gint runtime_min;
+  gboolean runtime_min_exclusive;
+  gint runtime_max;
+  gboolean runtime_max_exclusive;
+
+  gint media_type_filter; /* -1 = any, 0 = film, 1 = tv_season */
+
+  gchar *status_filter;
+  gboolean negate_status_filter;
+
+  GPtrArray *include_paths;
+  GPtrArray *exclude_paths;
+
+  gchar *imdb_id_filter;
+  gint tmdb_id_filter;
+
   gchar *sort_by;
   gboolean sort_ascending;
 };
@@ -168,5 +201,7 @@ void episode_free(Episode *episode);
 /* Filter state */
 void filter_state_init(FilterState *filter);
 void filter_state_clear(FilterState *filter);
+void filter_state_copy(FilterState *dst, const FilterState *src);
+void filter_state_reset_search_fields(FilterState *filter);
 
 #endif /* REELGTK_APP_H */

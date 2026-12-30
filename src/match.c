@@ -190,7 +190,9 @@ void match_show(ReelApp *app, gint64 film_id) {
   ctx->search_entry = gtk_entry_new();
   gtk_entry_set_placeholder_text(
       GTK_ENTRY(ctx->search_entry),
-      (film->media_type == MEDIA_TV_SEASON) ? "Search TMDB TV..." : "Search TMDB...");
+      (film->media_type == MEDIA_TV_SEASON)
+          ? "Search TV title, IMDb ID (tt...), or TMDB ID/URL..."
+          : "Search title, IMDb ID (tt...), or TMDB ID/URL...");
   if (film->title) {
     gtk_entry_set_text(GTK_ENTRY(ctx->search_entry), film->title);
   }
@@ -284,8 +286,10 @@ static void on_tv_toggle(GtkToggleButton *button, gpointer user_data) {
   MatchDialogContext *ctx = (MatchDialogContext *)user_data;
   gboolean enabled = gtk_toggle_button_get_active(button);
 
-  gtk_entry_set_placeholder_text(GTK_ENTRY(ctx->search_entry),
-                                 enabled ? "Search TMDB TV..." : "Search TMDB...");
+  gtk_entry_set_placeholder_text(
+      GTK_ENTRY(ctx->search_entry),
+      enabled ? "Search TV title, IMDb ID (tt...), or TMDB ID/URL..."
+              : "Search title, IMDb ID (tt...), or TMDB ID/URL...");
   clear_results(ctx);
 }
 
@@ -299,14 +303,11 @@ static void on_search_clicked(GtkButton *button, gpointer user_data) {
 
   clear_results(ctx);
 
-  /* Search TMDB */
-  if (ctx->media_type == MEDIA_TV_SEASON ||
+  /* Smart search: supports IMDb ID/URL, TMDB ID/URL, and title + optional year */
+  gboolean prefer_tv =
       (ctx->tv_checkbox &&
-       gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->tv_checkbox)))) {
-    ctx->search_results = scraper_search_tv(ctx->app, query, 0);
-  } else {
-    ctx->search_results = scraper_search_tmdb(ctx->app, query, 0);
-  }
+       gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->tv_checkbox)));
+  ctx->search_results = scraper_search_manual(ctx->app, query, prefer_tv);
 
   if (!ctx->search_results) {
     GtkWidget *label = gtk_label_new("No results found");
@@ -323,12 +324,19 @@ static void on_search_clicked(GtkButton *button, gpointer user_data) {
     gtk_container_set_border_width(GTK_CONTAINER(row), 8);
 
     /* Title and year */
-    gchar *text = g_strdup_printf("%s (%d)", result->title, result->year);
+    gchar *text = result->is_tv
+                      ? g_strdup_printf("[TV] %s (%d)", result->title,
+                                        result->year)
+                      : g_strdup_printf("%s (%d)", result->title, result->year);
     GtkWidget *title_label = gtk_label_new(text);
     gtk_label_set_xalign(GTK_LABEL(title_label), 0);
     gtk_widget_set_hexpand(title_label, TRUE);
     gtk_box_pack_start(GTK_BOX(row), title_label, TRUE, TRUE, 0);
     g_free(text);
+
+    if (result->overview && *result->overview) {
+      gtk_widget_set_tooltip_text(row, result->overview);
+    }
 
     /* Rating */
     if (result->vote_average > 0) {
@@ -338,9 +346,11 @@ static void on_search_clicked(GtkButton *button, gpointer user_data) {
       g_free(rating);
     }
 
-    /* Store TMDB ID on the row */
+    /* Store TMDB ID and media type on the row */
     g_object_set_data(G_OBJECT(row), "tmdb_id",
                       GINT_TO_POINTER(result->tmdb_id));
+    g_object_set_data(G_OBJECT(row), "is_tv",
+                      GINT_TO_POINTER(result->is_tv ? 1 : 0));
 
     gtk_list_box_insert(GTK_LIST_BOX(ctx->results_list), row, -1);
   }
@@ -366,15 +376,15 @@ static void on_apply_clicked(GtkButton *button, gpointer user_data) {
   GtkWidget *row_box = gtk_bin_get_child(GTK_BIN(selected));
   gint tmdb_id =
       GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row_box), "tmdb_id"));
+  gboolean result_is_tv =
+      GPOINTER_TO_INT(g_object_get_data(G_OBJECT(row_box), "is_tv")) != 0;
 
   /* Fetch and update on a worker thread to keep UI responsive */
   ApplyMatchTask *task = g_new0(ApplyMatchTask, 1);
   task->app = ctx->app;
   task->film_id = ctx->film_id;
   task->tmdb_id = tmdb_id;
-  task->convert_to_tv_season =
-      (ctx->tv_checkbox &&
-       gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ctx->tv_checkbox)));
+  task->convert_to_tv_season = result_is_tv;
 
   GtkWidget *busy_dialog = gtk_message_dialog_new(
       GTK_WINDOW(ctx->dialog), GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_NONE,

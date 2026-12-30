@@ -9,7 +9,7 @@ CFLAGS = -Wall -Wextra -g -O2 $(shell pkg-config --cflags $(PKGS))
 # The header is typically in a default include path, and linking with -lturbojpeg
 # is sufficient.
 TURBOJPEG_LIBS ?= $(shell pkg-config --libs libturbojpeg 2>/dev/null || echo -lturbojpeg)
-LDFLAGS = $(shell pkg-config --libs $(PKGS)) $(TURBOJPEG_LIBS) -lpthread
+LDFLAGS = $(shell pkg-config --libs $(PKGS)) $(TURBOJPEG_LIBS) -lpthread -lm
 DEPFLAGS = -MMD -MP
 
 SRC_DIR = src
@@ -60,7 +60,7 @@ $(BUILD_DIR)/match.o: $(SRC_DIR)/app.h $(SRC_DIR)/match.h $(SRC_DIR)/scraper.h
 $(BUILD_DIR)/filter.o: $(SRC_DIR)/app.h $(SRC_DIR)/filter.h $(SRC_DIR)/db.h
 $(BUILD_DIR)/db.o: $(SRC_DIR)/db.h
 $(BUILD_DIR)/scanner.o: $(SRC_DIR)/scanner.h $(SRC_DIR)/db.h $(SRC_DIR)/utils.h
-$(BUILD_DIR)/scraper.o: $(SRC_DIR)/scraper.h $(SRC_DIR)/db.h $(SRC_DIR)/config.h
+$(BUILD_DIR)/scraper.o: $(SRC_DIR)/scraper.h $(SRC_DIR)/scanner.h $(SRC_DIR)/db.h $(SRC_DIR)/config.h $(SRC_DIR)/utils.h
 $(BUILD_DIR)/config.o: $(SRC_DIR)/config.h
 $(BUILD_DIR)/player.o: $(SRC_DIR)/player.h $(SRC_DIR)/config.h
 $(BUILD_DIR)/utils.o: $(SRC_DIR)/utils.h

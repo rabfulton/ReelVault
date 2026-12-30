@@ -3,6 +3,7 @@
  * Fetches film metadata and posters from The Movie Database API
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@
 /* Include our headers after curl to avoid macro conflicts */
 #include "config.h"
 #include "db.h"
+#include "scanner.h"
 #include "scraper.h"
 #include "utils.h"
 
@@ -99,67 +101,7 @@ static gboolean download_file(const char *url, const char *dest_path) {
 }
 
 static gchar *clean_tmdb_query(const gchar *query) {
-  if (!query)
-    return NULL;
-
-  const gchar *input = query;
-  gchar *basename = NULL;
-
-  /* If a user pastes a path, use just the filename. */
-  if (strchr(query, '/') != NULL) {
-    basename = g_path_get_basename(query);
-    input = basename;
-  }
-
-  /* Strip common video extension. */
-  gchar *no_ext = g_strdup(input);
-  gchar *dot = strrchr(no_ext, '.');
-  if (dot) {
-    const char *ext = dot + 1;
-    if (g_ascii_strcasecmp(ext, "mkv") == 0 || g_ascii_strcasecmp(ext, "mp4") == 0 ||
-        g_ascii_strcasecmp(ext, "avi") == 0 || g_ascii_strcasecmp(ext, "mov") == 0 ||
-        g_ascii_strcasecmp(ext, "m4v") == 0 || g_ascii_strcasecmp(ext, "wmv") == 0 ||
-        g_ascii_strcasecmp(ext, "flv") == 0 || g_ascii_strcasecmp(ext, "webm") == 0) {
-      *dot = '\0';
-    }
-  }
-
-  gchar *normalized = utils_normalize_title(no_ext);
-  g_free(no_ext);
-  g_free(basename);
-
-  if (!normalized)
-    return NULL;
-
-  /* Remove season/episode markers: S01E01, S01, "Season 1", etc. */
-  GRegex *re_sxxeyy =
-      g_regex_new("(?i)\\bS\\s*\\d{1,2}\\s*E\\s*\\d{1,2}\\b", 0, 0, NULL);
-  gchar *tmp = g_regex_replace(re_sxxeyy, normalized, -1, 0, "", 0, NULL);
-  g_regex_unref(re_sxxeyy);
-  g_free(normalized);
-  normalized = tmp;
-
-  GRegex *re_sxx = g_regex_new("(?i)\\bS\\s*\\d{1,2}\\b", 0, 0, NULL);
-  tmp = g_regex_replace(re_sxx, normalized, -1, 0, "", 0, NULL);
-  g_regex_unref(re_sxx);
-  g_free(normalized);
-  normalized = tmp;
-
-  GRegex *re_season =
-      g_regex_new("(?i)\\b(Season|Series)\\s*\\d+\\b", 0, 0, NULL);
-  tmp = g_regex_replace(re_season, normalized, -1, 0, "", 0, NULL);
-  g_regex_unref(re_season);
-  g_free(normalized);
-  normalized = tmp;
-
-  GRegex *re_ws = g_regex_new("\\s{2,}", 0, 0, NULL);
-  tmp = g_regex_replace(re_ws, normalized, -1, 0, " ", 0, NULL);
-  g_regex_unref(re_ws);
-  g_free(normalized);
-  normalized = tmp;
-
-  g_strstrip(normalized);
-  return normalized;
+  return utils_clean_tmdb_query(query);
 }
 
 static gchar *tmdb_encoded_language(ReelApp *app) {
@@ -276,6 +218,9 @@ GList *scraper_search_tmdb(ReelApp *app, const gchar *query, gint year) {
       if (json_object_object_get_ex(item, "title", &val)) {
         result->title = g_strdup(json_object_get_string(val));
       }
+      if (json_object_object_get_ex(item, "original_title", &val)) {
+        result->original_title = g_strdup(json_object_get_string(val));
+      }
       if (json_object_object_get_ex(item, "release_date", &val)) {
         const char *date = json_object_get_string(val);
         if (date && strlen(date) >= 4) {
@@ -294,6 +239,13 @@ GList *scraper_search_tmdb(ReelApp *app, const gchar *query, gint year) {
       if (json_object_object_get_ex(item, "vote_average", &val)) {
         result->vote_average = json_object_get_double(val);
       }
+      if (json_object_object_get_ex(item, "popularity", &val)) {
+        result->popularity = json_object_get_double(val);
+      }
+      if (json_object_object_get_ex(item, "vote_count", &val)) {
+        result->vote_count = json_object_get_int(val);
+      }
+      result->is_tv = FALSE;
 
       results = g_list_append(results, result);
     }
@@ -359,6 +311,8 @@ GList *scraper_search_tv(ReelApp *app, const gchar *query, gint year) {
         result->tmdb_id = json_object_get_int(val);
       if (json_object_object_get_ex(item, "name", &val))
         result->title = g_strdup(json_object_get_string(val));
+      if (json_object_object_get_ex(item, "original_name", &val))
+        result->original_title = g_strdup(json_object_get_string(val));
       if (json_object_object_get_ex(item, "first_air_date", &val)) {
         const char *date = json_object_get_string(val);
         if (date && strlen(date) >= 4)
@@ -373,12 +327,244 @@ GList *scraper_search_tv(ReelApp *app, const gchar *query, gint year) {
         result->overview = g_strdup(json_object_get_string(val));
       if (json_object_object_get_ex(item, "vote_average", &val))
         result->vote_average = json_object_get_double(val);
+      if (json_object_object_get_ex(item, "popularity", &val))
+        result->popularity = json_object_get_double(val);
+      if (json_object_object_get_ex(item, "vote_count", &val))
+        result->vote_count = json_object_get_int(val);
+      result->is_tv = TRUE;
 
       results = g_list_append(results, result);
     }
   }
   json_object_put(root);
   return results;
+}
+
+static TmdbSearchResult *parse_tmdb_result_item(struct json_object *item,
+                                                gboolean is_tv) {
+  if (!item)
+    return NULL;
+  struct json_object *val = NULL;
+  gint id = 0;
+  if (json_object_object_get_ex(item, "id", &val))
+    id = json_object_get_int(val);
+  if (id <= 0)
+    return NULL;
+
+  TmdbSearchResult *r = g_new0(TmdbSearchResult, 1);
+  r->tmdb_id = id;
+  r->is_tv = is_tv;
+
+  if (json_object_object_get_ex(item, is_tv ? "name" : "title", &val))
+    r->title = g_strdup(json_object_get_string(val));
+  if (json_object_object_get_ex(item,
+                                is_tv ? "original_name" : "original_title",
+                                &val))
+    r->original_title = g_strdup(json_object_get_string(val));
+  if (json_object_object_get_ex(
+          item, is_tv ? "first_air_date" : "release_date", &val)) {
+    const char *date = json_object_get_string(val);
+    if (date && strlen(date) >= 4)
+      r->year = atoi(date);
+  }
+  if (json_object_object_get_ex(item, "poster_path", &val)) {
+    const char *path = json_object_get_string(val);
+    if (path)
+      r->poster_path = g_strdup(path);
+  }
+  if (json_object_object_get_ex(item, "overview", &val))
+    r->overview = g_strdup(json_object_get_string(val));
+  if (json_object_object_get_ex(item, "vote_average", &val))
+    r->vote_average = json_object_get_double(val);
+  if (json_object_object_get_ex(item, "popularity", &val))
+    r->popularity = json_object_get_double(val);
+  if (json_object_object_get_ex(item, "vote_count", &val))
+    r->vote_count = json_object_get_int(val);
+  return r;
+}
+
+GList *scraper_find_by_imdb_id(ReelApp *app, const gchar *imdb_id,
+                               gboolean prefer_tv) {
+  if (!app || !app->tmdb_api_key || !*app->tmdb_api_key || !imdb_id ||
+      !*imdb_id)
+    return NULL;
+
+  gchar *encoded_language = tmdb_encoded_language(app);
+  gchar *url = g_strdup_printf(
+      "%s/find/%s?api_key=%s&external_source=imdb_id&language=%s",
+      TMDB_API_BASE, imdb_id, app->tmdb_api_key, encoded_language);
+  g_free(encoded_language);
+
+  char *json_str = http_get(url);
+  g_free(url);
+  if (!json_str)
+    return NULL;
+
+  struct json_object *root = json_tokener_parse(json_str);
+  g_free(json_str);
+  if (!root)
+    return NULL;
+
+  GList *results = NULL;
+  const char *order[2] = {prefer_tv ? "tv_results" : "movie_results",
+                          prefer_tv ? "movie_results" : "tv_results"};
+  gboolean flags[2] = {prefer_tv, !prefer_tv};
+
+  for (int pass = 0; pass < 2; pass++) {
+    struct json_object *arr = NULL;
+    if (json_object_object_get_ex(root, order[pass], &arr) && arr) {
+      int len = json_object_array_length(arr);
+      for (int i = 0; i < len; i++) {
+        TmdbSearchResult *r =
+            parse_tmdb_result_item(json_object_array_get_idx(arr, i), flags[pass]);
+        if (r)
+          results = g_list_append(results, r);
+      }
+    }
+  }
+
+  json_object_put(root);
+  return results;
+}
+
+GList *scraper_lookup_by_tmdb_id(ReelApp *app, gint tmdb_id, gboolean is_tv) {
+  if (!app || !app->tmdb_api_key || !*app->tmdb_api_key || tmdb_id <= 0)
+    return NULL;
+
+  gchar *encoded_language = tmdb_encoded_language(app);
+  gchar *url = g_strdup_printf("%s/%s/%d?api_key=%s&language=%s", TMDB_API_BASE,
+                               is_tv ? "tv" : "movie", tmdb_id,
+                               app->tmdb_api_key, encoded_language);
+  g_free(encoded_language);
+
+  char *json_str = http_get(url);
+  g_free(url);
+  if (!json_str)
+    return NULL;
+
+  struct json_object *root = json_tokener_parse(json_str);
+  g_free(json_str);
+  if (!root)
+    return NULL;
+
+  GList *results = NULL;
+  TmdbSearchResult *r = parse_tmdb_result_item(root, is_tv);
+  if (r)
+    results = g_list_append(results, r);
+  json_object_put(root);
+  return results;
+}
+
+GList *scraper_search_manual(ReelApp *app, const gchar *raw_input,
+                             gboolean prefer_tv) {
+  if (!app || !raw_input || !*raw_input)
+    return NULL;
+
+  gchar *trimmed = g_strdup(raw_input);
+  g_strstrip(trimmed);
+  if (!*trimmed) {
+    g_free(trimmed);
+    return NULL;
+  }
+
+  /* 1. IMDb ID or URL */
+  GRegex *re_imdb = g_regex_new("(?:^|[^a-zA-Z0-9])(tt\\d{6,10})(?:$|[^0-9])",
+                                G_REGEX_CASELESS, 0, NULL);
+  GMatchInfo *mi = NULL;
+  if (g_regex_match(re_imdb, trimmed, 0, &mi)) {
+    gchar *id = g_match_info_fetch(mi, 1);
+    gchar *lower = g_ascii_strdown(id, -1);
+    g_free(id);
+    g_match_info_free(mi);
+    g_regex_unref(re_imdb);
+    g_free(trimmed);
+    GList *res = scraper_find_by_imdb_id(app, lower, prefer_tv);
+    g_free(lower);
+    return res;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_imdb);
+
+  /* 2. TMDB URL */
+  GRegex *re_url = g_regex_new("themoviedb\\.org/(movie|tv)/(\\d+)",
+                               G_REGEX_CASELESS, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_url, trimmed, 0, &mi)) {
+    gchar *tp = g_match_info_fetch(mi, 1);
+    gchar *ids = g_match_info_fetch(mi, 2);
+    gboolean is_tv = (g_ascii_strcasecmp(tp, "tv") == 0);
+    gint id = atoi(ids);
+    g_free(tp);
+    g_free(ids);
+    g_match_info_free(mi);
+    g_regex_unref(re_url);
+    g_free(trimmed);
+    return scraper_lookup_by_tmdb_id(app, id, is_tv);
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_url);
+
+  /* 3. Explicit tmdb: prefix (tmdb:603, tmdb:movie:603, tmdb:tv:1396) */
+  GRegex *re_pfx = g_regex_new("^tmdb\\s*:\\s*(?:(movie|tv)\\s*:\\s*)?(\\d+)$",
+                               G_REGEX_CASELESS, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_pfx, trimmed, 0, &mi)) {
+    gchar *tp = g_match_info_fetch(mi, 1);
+    gchar *ids = g_match_info_fetch(mi, 2);
+    gboolean is_tv =
+        (tp && *tp) ? (g_ascii_strcasecmp(tp, "tv") == 0) : prefer_tv;
+    gint id = atoi(ids);
+    g_free(tp);
+    g_free(ids);
+    g_match_info_free(mi);
+    g_regex_unref(re_pfx);
+    g_free(trimmed);
+    return scraper_lookup_by_tmdb_id(app, id, is_tv);
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_pfx);
+
+  /* 4. Title with optional trailing year like "Dune (2021)" */
+  gchar *query_title = NULL;
+  gint year = 0;
+  GRegex *re_year =
+      g_regex_new("^(.+?)\\s+[\\(\\[]?((?:19|20)\\d{2})[\\)\\]]?$", 0, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_year, trimmed, 0, &mi)) {
+    gchar *tpart = g_match_info_fetch(mi, 1);
+    gchar *ypart = g_match_info_fetch(mi, 2);
+    g_strstrip(tpart);
+    if (*tpart) {
+      query_title = tpart;
+      year = atoi(ypart);
+    } else {
+      g_free(tpart);
+    }
+    g_free(ypart);
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_year);
+
+  GList *res = NULL;
+  if (query_title && year > 0) {
+    res = prefer_tv ? scraper_search_tv(app, query_title, year)
+                    : scraper_search_tmdb(app, query_title, year);
+    if (!res) {
+      res = prefer_tv ? scraper_search_tv(app, trimmed, 0)
+                      : scraper_search_tmdb(app, trimmed, 0);
+    }
+  } else {
+    res = prefer_tv ? scraper_search_tv(app, trimmed, 0)
+                    : scraper_search_tmdb(app, trimmed, 0);
+  }
+
+  g_free(query_title);
+  g_free(trimmed);
+  return res;
 }
 
 static gboolean fetch_tv_season_details(ReelApp *app, Film *film,
@@ -779,10 +965,202 @@ gboolean scraper_download_poster(ReelApp *app, const gchar *poster_path,
 void tmdb_search_result_free(TmdbSearchResult *result) {
   if (result) {
     g_free(result->title);
+    g_free(result->original_title);
     g_free(result->poster_path);
     g_free(result->overview);
     g_free(result);
   }
+}
+
+static TmdbSearchResult *tmdb_search_result_copy(const TmdbSearchResult *r) {
+  if (!r)
+    return NULL;
+  TmdbSearchResult *c = g_new0(TmdbSearchResult, 1);
+  c->tmdb_id = r->tmdb_id;
+  c->title = g_strdup(r->title);
+  c->original_title = g_strdup(r->original_title);
+  c->year = r->year;
+  c->poster_path = g_strdup(r->poster_path);
+  c->overview = g_strdup(r->overview);
+  c->vote_average = r->vote_average;
+  c->popularity = r->popularity;
+  c->vote_count = r->vote_count;
+  c->is_tv = r->is_tv;
+  return c;
+}
+
+static gchar *strip_tv_season_suffix(const gchar *title) {
+  if (!title)
+    return g_strdup("");
+  GRegex *re = g_regex_new(
+      "\\s*(?:-\\s*)?(?:season\\s*\\d+|series\\s*\\d+|specials|s\\d{1,2})\\s*$",
+      G_REGEX_CASELESS, 0, NULL);
+  gchar *out = g_regex_replace_literal(re, title, -1, 0, "", 0, NULL);
+  g_regex_unref(re);
+  g_strstrip(out);
+  return out;
+}
+
+TmdbSearchResult *scraper_select_best_auto_match(const gchar *query_title,
+                                                 gint query_year,
+                                                 gboolean is_tv,
+                                                 GList *results) {
+  if (!results || !query_title || !*query_title)
+    return NULL;
+
+  gchar *stripped =
+      is_tv ? strip_tv_season_suffix(query_title) : g_strdup(query_title);
+  gchar *cleaned = utils_clean_tmdb_query(stripped);
+  const gchar *base_title =
+      (cleaned && *cleaned) ? cleaned : stripped;
+
+  if (!base_title || !*base_title) {
+    g_free(stripped);
+    g_free(cleaned);
+    return NULL;
+  }
+
+  const TmdbSearchResult *best_r = NULL;
+  gdouble best_score = -1.0;
+  gdouble best_sim = 0.0;
+  gdouble second_score = 0.0;
+  gint valid_count = 0;
+
+  for (GList *l = results; l != NULL; l = l->next) {
+    const TmdbSearchResult *cand = (const TmdbSearchResult *)l->data;
+    if (!cand || cand->tmdb_id <= 0)
+      continue;
+
+    gdouble sim = utils_title_similarity(base_title, cand->title);
+    if (cand->original_title && *cand->original_title) {
+      gdouble orig_sim =
+          utils_title_similarity(base_title, cand->original_title);
+      if (orig_sim > sim)
+        sim = orig_sim;
+    }
+
+    if (sim < 0.55)
+      continue;
+
+    gdouble score = sim;
+    if (query_year > 0 && cand->year > 0) {
+      gint diff = abs(cand->year - query_year);
+      if (diff == 0)
+        score += 0.25;
+      else if (diff == 1)
+        score += 0.10;
+      else if (diff == 2)
+        score -= 0.10;
+      else
+        score -= 0.35;
+    }
+
+    if (cand->vote_count > 0) {
+      gdouble vf = log10((gdouble)cand->vote_count + 1.0) / 3.0;
+      if (vf > 1.0)
+        vf = 1.0;
+      score += 0.04 * vf;
+    }
+
+    valid_count++;
+    if (score > best_score) {
+      if (best_score >= 0.0)
+        second_score = best_score;
+      best_score = score;
+      best_sim = sim;
+      best_r = cand;
+    } else if (score > second_score) {
+      second_score = score;
+    }
+  }
+
+  g_free(stripped);
+  g_free(cleaned);
+
+  if (!best_r)
+    return NULL;
+
+  gdouble margin = best_score - second_score;
+  if (query_year > 0) {
+    gboolean year_close =
+        (best_r->year > 0 && abs(best_r->year - query_year) <= 1);
+    if (year_close && best_sim >= 0.72 && best_score >= 0.85) {
+      if (valid_count == 1 || margin >= 0.06 || best_sim >= 0.96) {
+        return tmdb_search_result_copy(best_r);
+      }
+    }
+    return NULL;
+  }
+
+  gdouble min_sim = is_tv ? 0.78 : 0.88;
+  if (best_sim >= min_sim && (valid_count == 1 || margin >= 0.10)) {
+    return tmdb_search_result_copy(best_r);
+  }
+  return NULL;
+}
+
+static GPtrArray *generate_fallback_queries(const gchar *title) {
+  GPtrArray *arr = g_ptr_array_new_with_free_func(g_free);
+  if (!title || !*title)
+    return arr;
+
+  gchar *base = g_strdup(title);
+  g_strstrip(base);
+
+  if (strchr(base, '&') != NULL) {
+    GRegex *re = g_regex_new("\\s*&\\s*", 0, 0, NULL);
+    gchar *alt = g_regex_replace_literal(re, base, -1, 0, " and ", 0, NULL);
+    g_regex_unref(re);
+    g_strstrip(alt);
+    if (*alt && g_ascii_strcasecmp(alt, base) != 0)
+      g_ptr_array_add(arr, alt);
+    else
+      g_free(alt);
+  } else {
+    GRegex *re = g_regex_new("\\band\\b", G_REGEX_CASELESS, 0, NULL);
+    if (g_regex_match(re, base, 0, NULL)) {
+      gchar *alt = g_regex_replace_literal(re, base, -1, 0, "&", 0, NULL);
+      g_strstrip(alt);
+      if (*alt && g_ascii_strcasecmp(alt, base) != 0)
+        g_ptr_array_add(arr, alt);
+      else
+        g_free(alt);
+    }
+    g_regex_unref(re);
+  }
+
+  static const char *const ROMANS[] = {"II", "III", "IV", "V", NULL};
+  static const char *const ARABICS[] = {"2", "3", "4", "5", NULL};
+  for (int i = 0; ROMANS[i] != NULL; i++) {
+    gchar *rpat = g_strdup_printf("\\b%s\\b", ROMANS[i]);
+    GRegex *re_r = g_regex_new(rpat, 0, 0, NULL);
+    g_free(rpat);
+    if (g_regex_match(re_r, base, 0, NULL)) {
+      gchar *alt =
+          g_regex_replace_literal(re_r, base, -1, 0, ARABICS[i], 0, NULL);
+      g_ptr_array_add(arr, alt);
+    }
+    g_regex_unref(re_r);
+
+    gchar *apat = g_strdup_printf("\\b%s\\b$", ARABICS[i]);
+    GRegex *re_a = g_regex_new(apat, 0, 0, NULL);
+    g_free(apat);
+    if (g_regex_match(re_a, base, 0, NULL)) {
+      gchar *alt =
+          g_regex_replace_literal(re_a, base, -1, 0, ROMANS[i], 0, NULL);
+      g_ptr_array_add(arr, alt);
+    }
+    g_regex_unref(re_a);
+  }
+
+  gchar *norm = utils_normalize_for_compare(base);
+  if (norm && *norm && g_ascii_strcasecmp(norm, base) != 0)
+    g_ptr_array_add(arr, norm);
+  else
+    g_free(norm);
+
+  g_free(base);
+  return arr;
 }
 
 /* Background scraping */
@@ -837,6 +1215,40 @@ static gboolean scraper_done_idle(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
+static gint try_auto_match_query(ReelApp *thread_app, const gchar *query,
+                                 gint year, gboolean is_tv,
+                                 volatile gboolean *running) {
+  if (!query || !*query || (running && !*running))
+    return 0;
+
+  if (year > 0) {
+    GList *results = is_tv ? scraper_search_tv(thread_app, query, year)
+                           : scraper_search_tmdb(thread_app, query, year);
+    TmdbSearchResult *best =
+        scraper_select_best_auto_match(query, year, is_tv, results);
+    g_list_free_full(results, (GDestroyNotify)tmdb_search_result_free);
+    if (best) {
+      gint id = best->tmdb_id;
+      tmdb_search_result_free(best);
+      return id;
+    }
+    if (running && !*running)
+      return 0;
+  }
+
+  GList *broad = is_tv ? scraper_search_tv(thread_app, query, 0)
+                       : scraper_search_tmdb(thread_app, query, 0);
+  TmdbSearchResult *best =
+      scraper_select_best_auto_match(query, year, is_tv, broad);
+  g_list_free_full(broad, (GDestroyNotify)tmdb_search_result_free);
+  if (best) {
+    gint id = best->tmdb_id;
+    tmdb_search_result_free(best);
+    return id;
+  }
+  return 0;
+}
+
 static gpointer scraper_thread_func(gpointer data) {
   ScraperContext *ctx = (ScraperContext *)data;
   ReelApp *app = ctx->app;
@@ -848,10 +1260,30 @@ static gpointer scraper_thread_func(gpointer data) {
     g_idle_add(scraper_done_idle, ctx);
     return NULL;
   }
+  sqlite3_busy_timeout(db, 5000);
   sqlite3_exec(db, "PRAGMA foreign_keys = ON;", NULL, NULL, NULL);
 
   ReelApp thread_app = *app;
   thread_app.db = db;
+
+  /* Pre-index already-matched TV seasons by parent show directory */
+  GHashTable *show_dir_to_tmdb =
+      g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+  GList *all_films = db_films_get_all(&thread_app, NULL);
+  for (GList *l = all_films; l != NULL; l = l->next) {
+    Film *f = (Film *)l->data;
+    if (f && f->media_type == MEDIA_TV_SEASON && f->tmdb_id > 0 &&
+        f->match_status != MATCH_STATUS_UNMATCHED && f->file_path) {
+      gchar *parent = g_path_get_dirname(f->file_path);
+      if (parent && *parent) {
+        g_hash_table_insert(show_dir_to_tmdb, parent,
+                            GINT_TO_POINTER(f->tmdb_id));
+      } else {
+        g_free(parent);
+      }
+    }
+  }
+  g_list_free_full(all_films, (GDestroyNotify)film_free);
 
   GList *unmatched = db_films_get_unmatched(&thread_app);
   ctx->total = g_list_length(unmatched);
@@ -859,44 +1291,119 @@ static gpointer scraper_thread_func(gpointer data) {
 
   for (GList *l = unmatched; l != NULL && ctx->running; l = l->next) {
     Film *film = (Film *)l->data;
+    gboolean is_tv = (film->media_type == MEDIA_TV_SEASON);
+    gint matched_tmdb_id = 0;
 
-    if (!film->title)
-      continue;
-
-    g_print("Searching TMDB for: %s (%d)\n", film->title, film->year);
-
-    GList *results;
-    if (film->media_type == MEDIA_TV_SEASON) {
-      results = scraper_search_tv(&thread_app, film->title, film->year);
-    } else {
-      results = scraper_search_tmdb(&thread_app, film->title, film->year);
+    /* Stage 0 (TV): Reuse TMDB show ID from an already-matched sibling season */
+    if (is_tv && film->file_path) {
+      gchar *parent = g_path_get_dirname(film->file_path);
+      gpointer found_ptr =
+          parent ? g_hash_table_lookup(show_dir_to_tmdb, parent) : NULL;
+      g_free(parent);
+      if (found_ptr) {
+        matched_tmdb_id = GPOINTER_TO_INT(found_ptr);
+      }
     }
 
-    if (results) {
-      TmdbSearchResult *first = (TmdbSearchResult *)results->data;
-
-      /* Auto-match if good confidence */
-      /* Simple heuristic: if top result title is similar and year matches */
-      gboolean good_match = FALSE;
-
-      if (first->year == film->year) {
-        good_match = TRUE;
-      } else if (film->year == 0 && g_list_length(results) == 1) {
-        good_match = TRUE;
+    /* Stage 1: Exact embedded ID or companion .nfo sidecar */
+    if (matched_tmdb_id == 0 && film->file_path) {
+      ExternalIdHint hint;
+      if (scanner_detect_external_id(film->file_path, is_tv, &hint)) {
+        if (hint.kind == EXTERNAL_ID_IMDB && hint.imdb_id) {
+          GList *found =
+              scraper_find_by_imdb_id(&thread_app, hint.imdb_id, is_tv);
+          for (GList *fl = found; fl != NULL; fl = fl->next) {
+            TmdbSearchResult *r = (TmdbSearchResult *)fl->data;
+            if (r && r->is_tv == is_tv) {
+              matched_tmdb_id = r->tmdb_id;
+              break;
+            }
+          }
+          if (matched_tmdb_id == 0 && found) {
+            matched_tmdb_id = ((TmdbSearchResult *)found->data)->tmdb_id;
+          }
+          g_list_free_full(found, (GDestroyNotify)tmdb_search_result_free);
+        } else if (hint.tmdb_id > 0) {
+          matched_tmdb_id = hint.tmdb_id;
+        }
+        external_id_hint_clear(&hint);
       }
+    }
 
-      if (film->media_type == MEDIA_TV_SEASON && g_list_length(results) > 0) {
-        /* Check if title matches reasonably well ignoring "Season X" part
-         * handled in search */
-        good_match = TRUE; /* Let's assume the first match is decent for now */
+    /* Infer premiere year from TV year ranges like "1988-2020" */
+    gint effective_year = film->year;
+    if (effective_year == 0 && is_tv) {
+      GRegex *re_yr = g_regex_new(
+          "\\b((?:19|20)\\d{2})\\s*-\\s*(?:(?:19|20)\\d{2}|present|ongoing)\\b",
+          G_REGEX_CASELESS, 0, NULL);
+      GMatchInfo *mi = NULL;
+      if ((film->title && g_regex_match(re_yr, film->title, 0, &mi)) ||
+          (film->file_path && g_regex_match(re_yr, film->file_path, 0, &mi))) {
+        gchar *ys = g_match_info_fetch(mi, 1);
+        effective_year = atoi(ys);
+        g_free(ys);
       }
+      if (mi)
+        g_match_info_free(mi);
+      g_regex_unref(re_yr);
+    }
 
-      if (good_match) {
-        scraper_fetch_and_update(&thread_app, film->id, first->tmdb_id);
+    /* Stage 2: Primary title + candidate scoring */
+    if (matched_tmdb_id == 0 && film->title && *film->title) {
+      matched_tmdb_id = try_auto_match_query(
+          &thread_app, film->title, effective_year, is_tv, &ctx->running);
+    }
+
+    /* Stage 3: Simplified alternate query fallbacks */
+    if (matched_tmdb_id == 0 && ctx->running && film->title && *film->title) {
+      gchar *stripped = is_tv ? strip_tv_season_suffix(film->title)
+                              : g_strdup(film->title);
+      gchar *cleaned = utils_clean_tmdb_query(stripped);
+      GPtrArray *alts =
+          generate_fallback_queries((cleaned && *cleaned) ? cleaned : stripped);
+      for (guint i = 0; i < alts->len && ctx->running && matched_tmdb_id == 0;
+           i++) {
+        const gchar *alt = (const gchar *)g_ptr_array_index(alts, i);
+        matched_tmdb_id = try_auto_match_query(
+            &thread_app, alt, effective_year, is_tv, &ctx->running);
+      }
+      g_ptr_array_unref(alts);
+      g_free(cleaned);
+      g_free(stripped);
+    }
+
+    /* Stage 4: Parent folder fallback for movies */
+    if (matched_tmdb_id == 0 && ctx->running && !is_tv && film->file_path) {
+      gchar *folder_title = NULL;
+      gint folder_year = 0;
+      if (scanner_parse_parent_folder_fallback(film->file_path, &folder_title,
+                                               &folder_year)) {
+        gboolean differs =
+            (!film->title ||
+             g_ascii_strcasecmp(folder_title, film->title) != 0) ||
+            (folder_year > 0 && folder_year != film->year);
+        if (differs) {
+          gint use_year = (folder_year > 0) ? folder_year : film->year;
+          matched_tmdb_id = try_auto_match_query(&thread_app, folder_title,
+                                                 use_year, FALSE, &ctx->running);
+        }
+        g_free(folder_title);
+      }
+    }
+
+    if (matched_tmdb_id > 0 && ctx->running) {
+      if (scraper_fetch_and_update(&thread_app, film->id, matched_tmdb_id)) {
         ctx->genres_updated = TRUE;
+        if (is_tv && film->file_path) {
+          gchar *parent = g_path_get_dirname(film->file_path);
+          if (parent && *parent) {
+            g_hash_table_insert(show_dir_to_tmdb, parent,
+                                GINT_TO_POINTER(matched_tmdb_id));
+          } else {
+            g_free(parent);
+          }
+        }
       }
-
-      g_list_free_full(results, (GDestroyNotify)tmdb_search_result_free);
     }
 
     ctx->done++;
@@ -912,6 +1419,7 @@ static gpointer scraper_thread_func(gpointer data) {
     g_usleep(250000); /* 250ms between requests */
   }
 
+  g_hash_table_destroy(show_dir_to_tmdb);
   g_list_free_full(unmatched, (GDestroyNotify)film_free);
   sqlite3_close(db);
   g_idle_add(scraper_done_idle, ctx);

@@ -6,6 +6,7 @@
 #include "filter.h"
 #include "db.h"
 #include "window.h"
+#include <stdlib.h>
 #include <string.h>
 
 /* Widget references stored on filter bar */
@@ -66,6 +67,14 @@ GtkWidget *filter_bar_create(ReelApp *app) {
   /* Centered search entry */
   GtkWidget *search_entry = gtk_search_entry_new();
   gtk_entry_set_placeholder_text(GTK_ENTRY(search_entry), "Search films...");
+  gtk_widget_set_tooltip_text(
+      search_entry,
+      "Search by title, or combine key:value tokens (prefix with - to exclude):\n"
+      "  year:1999, 1990-1999, >=2015, 90s | decade:80s\n"
+      "  actor:/cast:Name | director:Name | genre:sci-fi\n"
+      "  rating:>=8, 7-8.5 | runtime:<2h, 90-120\n"
+      "  type:movie|tv | status:unmatched|matched|manual | is:tv\n"
+      "  plot:keyword | path:4k | imdb:tt... | tmdb:603");
   gtk_widget_set_size_request(search_entry, 420, -1);
   gtk_widget_set_halign(search_entry, GTK_ALIGN_CENTER);
   gtk_widget_set_hexpand(search_entry, TRUE);
@@ -299,16 +308,469 @@ static void on_search_changed(GtkSearchEntry *entry, gpointer user_data) {
   window_refresh_films(app);
 }
 
+static void add_str_token(GPtrArray **arr, const gchar *val) {
+  if (!arr || !val || !*val)
+    return;
+  if (!*arr) {
+    *arr = g_ptr_array_new_with_free_func(g_free);
+  }
+  g_ptr_array_add(*arr, g_strdup(val));
+}
+
+static gboolean parse_decade_value(const gchar *raw, gint *out_from,
+                                   gint *out_to) {
+  if (!raw || !*raw)
+    return FALSE;
+  gchar *s = g_ascii_strdown(raw, -1);
+  g_strstrip(s);
+  gsize len = strlen(s);
+  if (len > 0 && s[len - 1] == 's') {
+    s[--len] = '\0';
+  }
+  char *endptr = NULL;
+  long val = strtol(s, &endptr, 10);
+  gboolean ok = (endptr && *endptr == '\0' && len > 0);
+  g_free(s);
+  if (!ok)
+    return FALSE;
+
+  if (len == 2 && val >= 0 && val <= 99) {
+    gint base = (val <= 29) ? (2000 + ((gint)val / 10) * 10)
+                            : (1900 + ((gint)val / 10) * 10);
+    *out_from = base;
+    *out_to = base + 9;
+    return TRUE;
+  }
+  if (len == 4 && val >= 1880 && val <= 2099) {
+    gint base = ((gint)val / 10) * 10;
+    *out_from = base;
+    *out_to = base + 9;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean parse_year_spec(const gchar *raw, gint *out_from,
+                                gint *out_to) {
+  *out_from = 0;
+  *out_to = 0;
+  if (!raw || !*raw)
+    return FALSE;
+
+  gchar *s = g_ascii_strdown(raw, -1);
+  g_strstrip(s);
+  gsize len = strlen(s);
+  if (len == 0) {
+    g_free(s);
+    return FALSE;
+  }
+
+  if (s[len - 1] == 's') {
+    gboolean ok = parse_decade_value(s, out_from, out_to);
+    g_free(s);
+    return ok;
+  }
+
+  GRegex *re_cmp = g_regex_new("^(>=|<=|>|<)(\\d{4})$", 0, 0, NULL);
+  GMatchInfo *mi = NULL;
+  if (g_regex_match(re_cmp, s, 0, &mi)) {
+    gchar *op = g_match_info_fetch(mi, 1);
+    gchar *ys = g_match_info_fetch(mi, 2);
+    gint y = atoi(ys);
+    if (g_strcmp0(op, ">=") == 0)
+      *out_from = y;
+    else if (g_strcmp0(op, ">") == 0)
+      *out_from = y + 1;
+    else if (g_strcmp0(op, "<=") == 0)
+      *out_to = y;
+    else if (g_strcmp0(op, "<") == 0)
+      *out_to = y - 1;
+    g_free(op);
+    g_free(ys);
+    g_match_info_free(mi);
+    g_regex_unref(re_cmp);
+    g_free(s);
+    return TRUE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_cmp);
+
+  GRegex *re_range =
+      g_regex_new("^(\\d{4})?(?:-|\\.\\.)(\\d{4})?$", 0, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_range, s, 0, &mi)) {
+    gchar *y1 = g_match_info_fetch(mi, 1);
+    gchar *y2 = g_match_info_fetch(mi, 2);
+    gboolean any = (y1 && *y1) || (y2 && *y2);
+    if (any) {
+      if (y1 && *y1)
+        *out_from = atoi(y1);
+      if (y2 && *y2)
+        *out_to = atoi(y2);
+      if (*out_from > 0 && *out_to > 0 && *out_from > *out_to) {
+        gint tmp = *out_from;
+        *out_from = *out_to;
+        *out_to = tmp;
+      }
+    }
+    g_free(y1);
+    g_free(y2);
+    g_match_info_free(mi);
+    g_regex_unref(re_range);
+    g_free(s);
+    return any;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_range);
+
+  GRegex *re_exact = g_regex_new("^(\\d{4})$", 0, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_exact, s, 0, &mi)) {
+    gint y = atoi(s);
+    *out_from = y;
+    *out_to = y;
+    g_match_info_free(mi);
+    g_regex_unref(re_exact);
+    g_free(s);
+    return TRUE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_exact);
+  g_free(s);
+  return FALSE;
+}
+
+static gboolean parse_rating_spec(const gchar *raw, gboolean negated,
+                                  FilterState *filter) {
+  if (!raw || !*raw)
+    return FALSE;
+
+  GRegex *re_range = g_regex_new(
+      "^(\\d+(?:\\.\\d+)?)(?:-|\\.\\.)(\\d+(?:\\.\\d+)?)$", 0, 0, NULL);
+  GMatchInfo *mi = NULL;
+  if (g_regex_match(re_range, raw, 0, &mi)) {
+    gchar *s1 = g_match_info_fetch(mi, 1);
+    gchar *s2 = g_match_info_fetch(mi, 2);
+    gdouble lo = g_ascii_strtod(s1, NULL);
+    gdouble hi = g_ascii_strtod(s2, NULL);
+    if (lo > hi) {
+      gdouble tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+    if (!negated) {
+      filter->rating_min = lo;
+      filter->rating_min_exclusive = FALSE;
+      filter->rating_max = hi;
+      filter->rating_max_exclusive = FALSE;
+    }
+    g_free(s1);
+    g_free(s2);
+    g_match_info_free(mi);
+    g_regex_unref(re_range);
+    return TRUE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_range);
+
+  GRegex *re_cmp =
+      g_regex_new("^(>=|<=|>|<)(\\d+(?:\\.\\d+)?)$", 0, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_cmp, raw, 0, &mi)) {
+    gchar *op = g_match_info_fetch(mi, 1);
+    gchar *vs = g_match_info_fetch(mi, 2);
+    gdouble v = g_ascii_strtod(vs, NULL);
+    if (!negated) {
+      if (g_strcmp0(op, ">=") == 0) {
+        filter->rating_min = v;
+        filter->rating_min_exclusive = FALSE;
+      } else if (g_strcmp0(op, ">") == 0) {
+        filter->rating_min = v;
+        filter->rating_min_exclusive = TRUE;
+      } else if (g_strcmp0(op, "<=") == 0) {
+        filter->rating_max = v;
+        filter->rating_max_exclusive = FALSE;
+      } else if (g_strcmp0(op, "<") == 0) {
+        filter->rating_max = v;
+        filter->rating_max_exclusive = TRUE;
+      }
+    } else {
+      if (g_strcmp0(op, ">=") == 0) {
+        filter->rating_max = v;
+        filter->rating_max_exclusive = TRUE;
+      } else if (g_strcmp0(op, ">") == 0) {
+        filter->rating_max = v;
+        filter->rating_max_exclusive = FALSE;
+      } else if (g_strcmp0(op, "<=") == 0) {
+        filter->rating_min = v;
+        filter->rating_min_exclusive = TRUE;
+      } else if (g_strcmp0(op, "<") == 0) {
+        filter->rating_min = v;
+        filter->rating_min_exclusive = FALSE;
+      }
+    }
+    g_free(op);
+    g_free(vs);
+    g_match_info_free(mi);
+    g_regex_unref(re_cmp);
+    return TRUE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_cmp);
+
+  GRegex *re_bare = g_regex_new("^(\\d+(?:\\.\\d+)?)\\+?$", 0, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_bare, raw, 0, &mi)) {
+    gchar *vs = g_match_info_fetch(mi, 1);
+    gdouble v = g_ascii_strtod(vs, NULL);
+    if (!negated) {
+      filter->rating_min = v;
+      filter->rating_min_exclusive = FALSE;
+    } else {
+      filter->rating_max = v;
+      filter->rating_max_exclusive = TRUE;
+    }
+    g_free(vs);
+    g_match_info_free(mi);
+    g_regex_unref(re_bare);
+    return TRUE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_bare);
+  return FALSE;
+}
+
+static gint parse_duration_minutes(const gchar *raw) {
+  if (!raw || !*raw)
+    return -1;
+
+  gchar *s = g_ascii_strdown(raw, -1);
+  g_strstrip(s);
+
+  GRegex *re_hm =
+      g_regex_new("^(\\d+(?:\\.\\d+)?)h(?:(\\d+)m?)?$", 0, 0, NULL);
+  GMatchInfo *mi = NULL;
+  if (g_regex_match(re_hm, s, 0, &mi)) {
+    gchar *hs = g_match_info_fetch(mi, 1);
+    gchar *ms = g_match_info_fetch(mi, 2);
+    gdouble hours = g_ascii_strtod(hs, NULL);
+    gint extra = (ms && *ms) ? atoi(ms) : 0;
+    g_free(hs);
+    g_free(ms);
+    g_match_info_free(mi);
+    g_regex_unref(re_hm);
+    g_free(s);
+    return (gint)(hours * 60.0 + 0.5) + extra;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_hm);
+
+  GRegex *re_min = g_regex_new("^(\\d+)(?:m|min)?$", 0, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_min, s, 0, &mi)) {
+    gchar *ms = g_match_info_fetch(mi, 1);
+    gint mins = atoi(ms);
+    g_free(ms);
+    g_match_info_free(mi);
+    g_regex_unref(re_min);
+    g_free(s);
+    return mins;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_min);
+  g_free(s);
+  return -1;
+}
+
+static gboolean parse_runtime_spec(const gchar *raw, gboolean negated,
+                                   FilterState *filter) {
+  if (!raw || !*raw)
+    return FALSE;
+
+  GRegex *re_range =
+      g_regex_new("^([^-\\.]+)(?:-|\\.\\.)([^-\\.]+)$", 0, 0, NULL);
+  GMatchInfo *mi = NULL;
+  if (g_regex_match(re_range, raw, 0, &mi)) {
+    gchar *s1 = g_match_info_fetch(mi, 1);
+    gchar *s2 = g_match_info_fetch(mi, 2);
+    gint lo = parse_duration_minutes(s1);
+    gint hi = parse_duration_minutes(s2);
+    g_free(s1);
+    g_free(s2);
+    g_match_info_free(mi);
+    g_regex_unref(re_range);
+    if (lo >= 0 && hi >= 0) {
+      if (lo > hi) {
+        gint tmp = lo;
+        lo = hi;
+        hi = tmp;
+      }
+      if (!negated) {
+        filter->runtime_min = lo;
+        filter->runtime_min_exclusive = FALSE;
+        filter->runtime_max = hi;
+        filter->runtime_max_exclusive = FALSE;
+      }
+      return TRUE;
+    }
+    return FALSE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_range);
+
+  GRegex *re_cmp = g_regex_new("^(>=|<=|>|<)(.+)$", 0, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_cmp, raw, 0, &mi)) {
+    gchar *op = g_match_info_fetch(mi, 1);
+    gchar *vs = g_match_info_fetch(mi, 2);
+    gint mins = parse_duration_minutes(vs);
+    g_free(vs);
+    g_match_info_free(mi);
+    g_regex_unref(re_cmp);
+    if (mins < 0) {
+      g_free(op);
+      return FALSE;
+    }
+    if (!negated) {
+      if (g_strcmp0(op, ">=") == 0) {
+        filter->runtime_min = mins;
+        filter->runtime_min_exclusive = FALSE;
+      } else if (g_strcmp0(op, ">") == 0) {
+        filter->runtime_min = mins;
+        filter->runtime_min_exclusive = TRUE;
+      } else if (g_strcmp0(op, "<=") == 0) {
+        filter->runtime_max = mins;
+        filter->runtime_max_exclusive = FALSE;
+      } else if (g_strcmp0(op, "<") == 0) {
+        filter->runtime_max = mins;
+        filter->runtime_max_exclusive = TRUE;
+      }
+    } else {
+      if (g_strcmp0(op, ">=") == 0) {
+        filter->runtime_max = mins;
+        filter->runtime_max_exclusive = TRUE;
+      } else if (g_strcmp0(op, ">") == 0) {
+        filter->runtime_max = mins;
+        filter->runtime_max_exclusive = FALSE;
+      } else if (g_strcmp0(op, "<=") == 0) {
+        filter->runtime_min = mins;
+        filter->runtime_min_exclusive = TRUE;
+      } else if (g_strcmp0(op, "<") == 0) {
+        filter->runtime_min = mins;
+        filter->runtime_min_exclusive = FALSE;
+      }
+    }
+    g_free(op);
+    return TRUE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_cmp);
+
+  gsize len = strlen(raw);
+  if (len > 1 && raw[len - 1] == '+') {
+    gchar *sub = g_strndup(raw, len - 1);
+    gint mins = parse_duration_minutes(sub);
+    g_free(sub);
+    if (mins >= 0) {
+      if (!negated) {
+        filter->runtime_min = mins;
+        filter->runtime_min_exclusive = FALSE;
+      } else {
+        filter->runtime_max = mins;
+        filter->runtime_max_exclusive = TRUE;
+      }
+      return TRUE;
+    }
+  }
+
+  gint mins = parse_duration_minutes(raw);
+  if (mins >= 0 && !negated) {
+    filter->runtime_min = mins;
+    filter->runtime_min_exclusive = FALSE;
+    filter->runtime_max = mins;
+    filter->runtime_max_exclusive = FALSE;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static const gchar *normalize_genre_alias(const gchar *raw) {
+  if (g_ascii_strcasecmp(raw, "sci-fi") == 0 ||
+      g_ascii_strcasecmp(raw, "scifi") == 0 ||
+      g_ascii_strcasecmp(raw, "sf") == 0) {
+    return "Science Fiction";
+  }
+  if (g_ascii_strcasecmp(raw, "doc") == 0 ||
+      g_ascii_strcasecmp(raw, "docs") == 0) {
+    return "Documentary";
+  }
+  return raw;
+}
+
+static gboolean apply_media_type_value(const gchar *raw, gboolean negated,
+                                       FilterState *filter) {
+  if (g_ascii_strcasecmp(raw, "movie") == 0 ||
+      g_ascii_strcasecmp(raw, "movies") == 0 ||
+      g_ascii_strcasecmp(raw, "film") == 0 ||
+      g_ascii_strcasecmp(raw, "films") == 0) {
+    filter->media_type_filter = negated ? MEDIA_TV_SEASON : MEDIA_FILM;
+    return TRUE;
+  }
+  if (g_ascii_strcasecmp(raw, "tv") == 0 ||
+      g_ascii_strcasecmp(raw, "series") == 0 ||
+      g_ascii_strcasecmp(raw, "show") == 0 ||
+      g_ascii_strcasecmp(raw, "shows") == 0 ||
+      g_ascii_strcasecmp(raw, "season") == 0 ||
+      g_ascii_strcasecmp(raw, "seasons") == 0) {
+    filter->media_type_filter = negated ? MEDIA_FILM : MEDIA_TV_SEASON;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean apply_status_value(const gchar *raw, gboolean negated,
+                                   FilterState *filter) {
+  if (g_ascii_strcasecmp(raw, "unmatched") == 0 ||
+      g_ascii_strcasecmp(raw, "matched") == 0 ||
+      g_ascii_strcasecmp(raw, "auto") == 0 ||
+      g_ascii_strcasecmp(raw, "manual") == 0 ||
+      g_ascii_strcasecmp(raw, "ignored") == 0) {
+    g_free(filter->status_filter);
+    filter->status_filter = g_ascii_strdown(raw, -1);
+    filter->negate_status_filter = negated;
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static gboolean is_known_search_key(const gchar *key) {
+  static const char *const KEYS[] = {
+      "actor",  "cast",    "director", "dir",    "plot",    "overview",
+      "title",  "genre",   "year",     "y",      "decade",  "rating",
+      "rate",   "runtime", "length",   "type",   "media",   "status",
+      "is",     "path",    "file",     "imdb",   "tmdb",    NULL};
+  for (int i = 0; KEYS[i] != NULL; i++) {
+    if (g_ascii_strcasecmp(key, KEYS[i]) == 0)
+      return TRUE;
+  }
+  return FALSE;
+}
+
 static void parse_search_text(ReelApp *app, const gchar *text) {
   if (!app)
     return;
 
-  g_free(app->filter.search_text);
-  app->filter.search_text = NULL;
-  g_free(app->filter.actor);
-  app->filter.actor = NULL;
-  g_free(app->filter.plot_text);
-  app->filter.plot_text = NULL;
+  filter_state_reset_search_fields(&app->filter);
 
   if (!text || !*text)
     return;
@@ -321,54 +783,152 @@ static void parse_search_text(ReelApp *app, const gchar *text) {
   }
 
   GString *title = g_string_new("");
+  GString *plot = g_string_new("");
 
   for (gint i = 0; i < argc; i++) {
-    const gchar *tok = argv[i];
-    if (!tok || !*tok)
+    const gchar *raw_tok = argv[i];
+    if (!raw_tok || !*raw_tok)
       continue;
 
+    gboolean negated = FALSE;
+    const gchar *tok = raw_tok;
+    if (tok[0] == '-' && tok[1] != '\0') {
+      negated = TRUE;
+      tok = raw_tok + 1;
+    }
+
+    const gchar *colon = strchr(tok, ':');
+    gchar *key = NULL;
     const gchar *value = NULL;
-    const gchar *key = NULL;
-    if (g_str_has_prefix(tok, "actor:") || g_str_has_prefix(tok, "cast:") ||
-        g_str_has_prefix(tok, "plot:") || g_str_has_prefix(tok, "title:")) {
-      key = tok;
-      value = strchr(tok, ':');
-      value = value ? value + 1 : NULL;
-      if (value && *value) {
-        /* ok */
-      } else if ((i + 1) < argc) {
-        value = argv[++i];
+    if (colon && colon > tok) {
+      gchar *candidate = g_strndup(tok, (gsize)(colon - tok));
+      if (is_known_search_key(candidate)) {
+        key = g_ascii_strdown(candidate, -1);
+        value = colon + 1;
+        if (*value == '\0' && (i + 1) < argc) {
+          value = argv[++i];
+        }
       }
+      g_free(candidate);
     }
 
+    gboolean handled = FALSE;
     if (key && value && *value) {
-      if (g_str_has_prefix(key, "actor:") || g_str_has_prefix(key, "cast:")) {
-        g_free(app->filter.actor);
-        app->filter.actor = g_strdup(value);
-        continue;
-      }
-      if (g_str_has_prefix(key, "plot:")) {
-        g_free(app->filter.plot_text);
-        app->filter.plot_text = g_strdup(value);
-        continue;
-      }
-      if (g_str_has_prefix(key, "title:")) {
-        if (title->len > 0)
-          g_string_append_c(title, ' ');
-        g_string_append(title, value);
-        continue;
+      if (g_strcmp0(key, "actor") == 0 || g_strcmp0(key, "cast") == 0) {
+        add_str_token(negated ? &app->filter.exclude_actors : &app->filter.actors,
+                      value);
+        handled = TRUE;
+      } else if (g_strcmp0(key, "director") == 0 ||
+                 g_strcmp0(key, "dir") == 0) {
+        add_str_token(
+            negated ? &app->filter.exclude_directors : &app->filter.directors,
+            value);
+        handled = TRUE;
+      } else if (g_strcmp0(key, "plot") == 0 ||
+                 g_strcmp0(key, "overview") == 0) {
+        if (negated) {
+          add_str_token(&app->filter.exclude_plots, value);
+        } else {
+          if (plot->len > 0)
+            g_string_append_c(plot, ' ');
+          g_string_append(plot, value);
+        }
+        handled = TRUE;
+      } else if (g_strcmp0(key, "title") == 0) {
+        if (negated) {
+          add_str_token(&app->filter.exclude_titles, value);
+        } else {
+          if (title->len > 0)
+            g_string_append_c(title, ' ');
+          g_string_append(title, value);
+        }
+        handled = TRUE;
+      } else if (g_strcmp0(key, "genre") == 0) {
+        const gchar *g = normalize_genre_alias(value);
+        add_str_token(negated ? &app->filter.exclude_genres
+                              : &app->filter.include_genres,
+                      g);
+        handled = TRUE;
+      } else if (g_strcmp0(key, "year") == 0 || g_strcmp0(key, "y") == 0 ||
+                 g_strcmp0(key, "decade") == 0) {
+        gint y_from = 0, y_to = 0;
+        gboolean ok = (g_strcmp0(key, "decade") == 0)
+                          ? parse_decade_value(value, &y_from, &y_to)
+                          : parse_year_spec(value, &y_from, &y_to);
+        if (ok) {
+          if (negated) {
+            app->filter.exclude_year_from = y_from;
+            app->filter.exclude_year_to = y_to;
+          } else {
+            if (y_from > 0) {
+              app->filter.year_from = (app->filter.year_from > 0)
+                                          ? MAX(app->filter.year_from, y_from)
+                                          : y_from;
+            }
+            if (y_to > 0) {
+              app->filter.year_to = (app->filter.year_to > 0)
+                                        ? MIN(app->filter.year_to, y_to)
+                                        : y_to;
+            }
+          }
+          handled = TRUE;
+        }
+      } else if (g_strcmp0(key, "rating") == 0 ||
+                 g_strcmp0(key, "rate") == 0) {
+        handled = parse_rating_spec(value, negated, &app->filter);
+      } else if (g_strcmp0(key, "runtime") == 0 ||
+                 g_strcmp0(key, "length") == 0) {
+        handled = parse_runtime_spec(value, negated, &app->filter);
+      } else if (g_strcmp0(key, "type") == 0 || g_strcmp0(key, "media") == 0) {
+        handled = apply_media_type_value(value, negated, &app->filter);
+      } else if (g_strcmp0(key, "status") == 0) {
+        handled = apply_status_value(value, negated, &app->filter);
+      } else if (g_strcmp0(key, "is") == 0) {
+        handled = apply_status_value(value, negated, &app->filter) ||
+                  apply_media_type_value(value, negated, &app->filter);
+      } else if (g_strcmp0(key, "path") == 0 || g_strcmp0(key, "file") == 0) {
+        add_str_token(negated ? &app->filter.exclude_paths
+                              : &app->filter.include_paths,
+                      value);
+        handled = TRUE;
+      } else if (g_strcmp0(key, "imdb") == 0) {
+        GRegex *re = g_regex_new("(tt\\d{6,10})", G_REGEX_CASELESS, 0, NULL);
+        GMatchInfo *mi = NULL;
+        if (g_regex_match(re, value, 0, &mi)) {
+          gchar *id = g_match_info_fetch(mi, 1);
+          g_free(app->filter.imdb_id_filter);
+          app->filter.imdb_id_filter = g_ascii_strdown(id, -1);
+          g_free(id);
+          handled = TRUE;
+        }
+        if (mi)
+          g_match_info_free(mi);
+        g_regex_unref(re);
+      } else if (g_strcmp0(key, "tmdb") == 0) {
+        gint id = atoi(value);
+        if (id > 0) {
+          app->filter.tmdb_id_filter = id;
+          handled = TRUE;
+        }
       }
     }
 
-    if (title->len > 0)
-      g_string_append_c(title, ' ');
-    g_string_append(title, tok);
+    g_free(key);
+
+    if (!handled) {
+      if (title->len > 0)
+        g_string_append_c(title, ' ');
+      g_string_append(title, raw_tok);
+    }
   }
 
   if (title->len > 0)
     app->filter.search_text = g_strdup(title->str);
+  if (plot->len > 0)
+    app->filter.plot_text = g_strdup(plot->str);
 
   g_string_free(title, TRUE);
+  g_string_free(plot, TRUE);
   g_strfreev(argv);
 }
 

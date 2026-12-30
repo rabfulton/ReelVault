@@ -271,17 +271,119 @@ void episode_free(Episode *episode) {
 
 /* Filter state */
 
+static GPtrArray *ptr_array_clone_strings(const GPtrArray *src) {
+  if (!src || src->len == 0)
+    return NULL;
+  GPtrArray *dst = g_ptr_array_new_with_free_func(g_free);
+  for (guint i = 0; i < src->len; i++) {
+    const gchar *s = (const gchar *)g_ptr_array_index(src, i);
+    if (s)
+      g_ptr_array_add(dst, g_strdup(s));
+  }
+  return dst;
+}
+
+static void ptr_array_clear_ptr(GPtrArray **arr) {
+  if (arr && *arr) {
+    g_ptr_array_unref(*arr);
+    *arr = NULL;
+  }
+}
+
 void filter_state_init(FilterState *filter) {
   memset(filter, 0, sizeof(FilterState));
+  filter->rating_min = -1.0;
+  filter->rating_max = -1.0;
+  filter->runtime_min = -1;
+  filter->runtime_max = -1;
+  filter->media_type_filter = -1;
   filter->sort_by = g_strdup("title");
   filter->sort_ascending = TRUE;
 }
 
+void filter_state_reset_search_fields(FilterState *filter) {
+  if (!filter)
+    return;
+
+  ptr_array_clear_ptr(&filter->include_genres);
+  ptr_array_clear_ptr(&filter->exclude_genres);
+  filter->exclude_year_from = 0;
+  filter->exclude_year_to = 0;
+  ptr_array_clear_ptr(&filter->actors);
+  ptr_array_clear_ptr(&filter->exclude_actors);
+  ptr_array_clear_ptr(&filter->directors);
+  ptr_array_clear_ptr(&filter->exclude_directors);
+  g_clear_pointer(&filter->search_text, g_free);
+  ptr_array_clear_ptr(&filter->exclude_titles);
+  g_clear_pointer(&filter->plot_text, g_free);
+  ptr_array_clear_ptr(&filter->exclude_plots);
+  filter->rating_min = -1.0;
+  filter->rating_min_exclusive = FALSE;
+  filter->rating_max = -1.0;
+  filter->rating_max_exclusive = FALSE;
+  filter->runtime_min = -1;
+  filter->runtime_min_exclusive = FALSE;
+  filter->runtime_max = -1;
+  filter->runtime_max_exclusive = FALSE;
+  filter->media_type_filter = -1;
+  g_clear_pointer(&filter->status_filter, g_free);
+  filter->negate_status_filter = FALSE;
+  ptr_array_clear_ptr(&filter->include_paths);
+  ptr_array_clear_ptr(&filter->exclude_paths);
+  g_clear_pointer(&filter->imdb_id_filter, g_free);
+  filter->tmdb_id_filter = 0;
+}
+
 void filter_state_clear(FilterState *filter) {
-  g_free(filter->genre);
-  g_free(filter->actor);
-  g_free(filter->director);
-  g_free(filter->search_text);
-  g_free(filter->plot_text);
-  g_free(filter->sort_by);
+  if (!filter)
+    return;
+  filter_state_reset_search_fields(filter);
+  g_clear_pointer(&filter->genre, g_free);
+  g_clear_pointer(&filter->sort_by, g_free);
+  filter->year_from = 0;
+  filter->year_to = 0;
+}
+
+void filter_state_copy(FilterState *dst, const FilterState *src) {
+  memset(dst, 0, sizeof(FilterState));
+  dst->rating_min = -1.0;
+  dst->rating_max = -1.0;
+  dst->runtime_min = -1;
+  dst->runtime_max = -1;
+  dst->media_type_filter = -1;
+  if (!src)
+    return;
+
+  dst->genre = g_strdup(src->genre);
+  dst->include_genres = ptr_array_clone_strings(src->include_genres);
+  dst->exclude_genres = ptr_array_clone_strings(src->exclude_genres);
+  dst->year_from = src->year_from;
+  dst->year_to = src->year_to;
+  dst->exclude_year_from = src->exclude_year_from;
+  dst->exclude_year_to = src->exclude_year_to;
+  dst->actors = ptr_array_clone_strings(src->actors);
+  dst->exclude_actors = ptr_array_clone_strings(src->exclude_actors);
+  dst->directors = ptr_array_clone_strings(src->directors);
+  dst->exclude_directors = ptr_array_clone_strings(src->exclude_directors);
+  dst->search_text = g_strdup(src->search_text);
+  dst->exclude_titles = ptr_array_clone_strings(src->exclude_titles);
+  dst->plot_text = g_strdup(src->plot_text);
+  dst->exclude_plots = ptr_array_clone_strings(src->exclude_plots);
+  dst->rating_min = src->rating_min;
+  dst->rating_min_exclusive = src->rating_min_exclusive;
+  dst->rating_max = src->rating_max;
+  dst->rating_max_exclusive = src->rating_max_exclusive;
+  dst->runtime_min = src->runtime_min;
+  dst->runtime_min_exclusive = src->runtime_min_exclusive;
+  dst->runtime_max = src->runtime_max;
+  dst->runtime_max_exclusive = src->runtime_max_exclusive;
+  dst->media_type_filter = src->media_type_filter;
+  dst->status_filter = g_strdup(src->status_filter);
+  dst->negate_status_filter = src->negate_status_filter;
+  dst->include_paths = ptr_array_clone_strings(src->include_paths);
+  dst->exclude_paths = ptr_array_clone_strings(src->exclude_paths);
+  dst->imdb_id_filter = g_strdup(src->imdb_id_filter);
+  dst->tmdb_id_filter = src->tmdb_id_filter;
+  dst->sort_by = g_strdup(src->sort_by);
+  dst->sort_ascending = src->sort_ascending;
 }

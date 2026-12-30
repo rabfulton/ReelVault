@@ -163,28 +163,13 @@ void window_apply_theme(ReelApp *app, GtkWidget *toplevel) {
 }
 
 static void filter_state_clone(FilterState *dst, const FilterState *src) {
-  memset(dst, 0, sizeof(*dst));
-  if (!src)
-    return;
-  dst->genre = g_strdup(src->genre);
-  dst->year_from = src->year_from;
-  dst->year_to = src->year_to;
-  dst->actor = g_strdup(src->actor);
-  dst->director = g_strdup(src->director);
-  dst->search_text = g_strdup(src->search_text);
-  dst->plot_text = g_strdup(src->plot_text);
-  dst->sort_by = g_strdup(src->sort_by);
-  dst->sort_ascending = src->sort_ascending;
+  filter_state_copy(dst, src);
 }
 
 static void filter_state_free_members(FilterState *f) {
   if (!f)
     return;
-  g_free(f->genre);
-  g_free(f->actor);
-  g_free(f->director);
-  g_free(f->search_text);
-  g_free(f->sort_by);
+  filter_state_clear(f);
   memset(f, 0, sizeof(*f));
 }
 
@@ -856,7 +841,8 @@ static void window_scan_paths(ReelApp *app, gchar **paths, gint paths_count) {
     return;
   }
 
-  if (app->tmdb_api_key && strlen(app->tmdb_api_key) > 0 && new_films > 0) {
+  if (app->tmdb_api_key && strlen(app->tmdb_api_key) > 0 &&
+      (new_films > 0 || db_films_count_unmatched(app) > 0)) {
     gtk_label_set_text(GTK_LABEL(ui->label), "Fetching metadata from TMDB...");
     gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(ui->progress), 0.0);
     scraper_start_background_with_progress(app, scraper_progress_cb,

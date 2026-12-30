@@ -7,11 +7,74 @@
 #include "db.h"
 #include "utils.h"
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Supported video extensions */
 static const char *VIDEO_EXTENSIONS[] = {
     ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".wmv", ".flv", ".webm", NULL};
+
+void external_id_hint_clear(ExternalIdHint *hint) {
+  if (!hint)
+    return;
+  g_clear_pointer(&hint->imdb_id, g_free);
+  hint->kind = EXTERNAL_ID_NONE;
+  hint->tmdb_id = 0;
+}
+
+static gint max_valid_release_year(void) {
+  GDateTime *now = g_date_time_new_now_local();
+  gint y = now ? g_date_time_get_year(now) + 1 : 2030;
+  if (now)
+    g_date_time_unref(now);
+  return y;
+}
+
+static gboolean is_valid_release_year(gint year) {
+  return year >= 1888 && year <= max_valid_release_year();
+}
+
+static gboolean is_generic_library_dirname(const gchar *dir_name) {
+  if (!dir_name)
+    return TRUE;
+  gchar *lower = g_ascii_strdown(dir_name, -1);
+  g_strstrip(lower);
+  if (strlen(lower) <= 1) {
+    g_free(lower);
+    return TRUE;
+  }
+
+  static const char *const GENERIC_DIRS[] = {
+      "movies",   "movie",    "films",     "film",     "videos",   "video",
+      "media",    "cinema",   "downloads", "download", "tv",       "tv shows",
+      "tvshows",  "shows",    "series",    "anime",    "bluray",   "dvd",
+      "4k",       "uhd",      "1080p",     "720p",     "bdmv",     "stream",
+      "video_ts", "library",  "collection", NULL};
+  for (int i = 0; GENERIC_DIRS[i] != NULL; i++) {
+    if (g_strcmp0(lower, GENERIC_DIRS[i]) == 0) {
+      g_free(lower);
+      return TRUE;
+    }
+  }
+
+  gboolean is_bucket =
+      g_regex_match_simple("^(?:19|20)\\d{2}s?$", lower, 0, 0);
+  g_free(lower);
+  return is_bucket;
+}
+
+static gboolean is_generic_video_filename(const gchar *normalized_title) {
+  if (!normalized_title || !*normalized_title)
+    return TRUE;
+  gchar *lower = g_ascii_strdown(normalized_title, -1);
+  g_strstrip(lower);
+  gboolean gen = g_regex_match_simple(
+      "^(?:movie|film|video|feature|main|title\\s*\\d*|cd\\s*\\d+|disc\\s*\\d+|"
+      "disk\\s*\\d+|part\\s*\\d+|vts\\s*\\d.*|\\d{1,5})$",
+      lower, 0, 0);
+  g_free(lower);
+  return gen;
+}
 
 static gboolean is_video_file(const gchar *filename) {
   const gchar *ext = strrchr(filename, '.');
@@ -30,44 +93,273 @@ gboolean scanner_parse_filename(const gchar *filename, gchar **title,
                                 gint *year) {
   *title = NULL;
   *year = 0;
+  if (!filename || !*filename)
+    return FALSE;
 
-  /* Get basename without extension */
   gchar *basename = g_path_get_basename(filename);
-  gchar *dot = strrchr(basename, '.');
-  if (dot)
-    *dot = '\0';
+  if (is_video_file(basename)) {
+    gchar *dot = strrchr(basename, '.');
+    if (dot && dot > basename)
+      *dot = '\0';
+  }
 
-  /* Try to find year in various formats */
-  GRegex *year_regex =
-      g_regex_new("(?:^|[._ \\[\\(])([12][0-9]{3})(?:[._ \\]\\)]|$)",
-                  G_REGEX_CASELESS, 0, NULL);
+  /* Strip embedded ID tags like {imdb-tt...} before scanning for years */
+  GRegex *re_curly = g_regex_new("\\{[^\\}]*\\}", 0, 0, NULL);
+  gchar *clean_base = g_regex_replace_literal(re_curly, basename, -1, 0, "", 0,
+                                              NULL);
+  g_regex_unref(re_curly);
+  g_free(basename);
 
-  GMatchInfo *match_info;
-  if (g_regex_match(year_regex, basename, 0, &match_info)) {
-    gchar *year_str = g_match_info_fetch(match_info, 1);
-    *year = atoi(year_str);
-    g_free(year_str);
+  gint chosen_year = 0;
+  gint chosen_cut_pos = -1;
 
-    /* Get position of year match to truncate title */
-    gint start_pos, end_pos;
-    g_match_info_fetch_pos(match_info, 0, &start_pos, &end_pos);
-
-    if (start_pos > 0) {
-      gchar *title_part = g_strndup(basename, start_pos);
-      *title = utils_normalize_title(title_part);
-      g_free(title_part);
+  /* Pass 1: Prefer last parenthesized/bracketed valid release year */
+  GRegex *re_paren = g_regex_new(
+      "[\\(\\[]\\s*((?:18[89]\\d|19\\d\\d|20\\d\\d))\\s*[\\)\\]]", 0, 0, NULL);
+  GMatchInfo *mi = NULL;
+  if (g_regex_match(re_paren, clean_base, 0, &mi)) {
+    while (g_match_info_matches(mi)) {
+      gchar *ys = g_match_info_fetch(mi, 1);
+      gint y = atoi(ys);
+      g_free(ys);
+      gint start_pos = 0, end_pos = 0;
+      g_match_info_fetch_pos(mi, 0, &start_pos, &end_pos);
+      if (is_valid_release_year(y) && start_pos > 0) {
+        chosen_year = y;
+        chosen_cut_pos = start_pos;
+      }
+      g_match_info_next(mi, NULL);
     }
   }
-  g_match_info_free(match_info);
-  g_regex_unref(year_regex);
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_paren);
 
-  /* If no title extracted, use cleaned basename */
-  if (*title == NULL) {
-    *title = utils_normalize_title(basename);
+  /* Pass 2: Fallback to last bare valid release year after title start */
+  if (chosen_year == 0) {
+    GRegex *re_bare = g_regex_new(
+        "(?<![\\p{L}\\p{N}])((?:18[89]\\d|19\\d\\d|20\\d\\d))(?![\\p{L}\\p{N}])",
+        0, 0, NULL);
+    mi = NULL;
+    if (g_regex_match(re_bare, clean_base, 0, &mi)) {
+      while (g_match_info_matches(mi)) {
+        gchar *ys = g_match_info_fetch(mi, 1);
+        gint y = atoi(ys);
+        g_free(ys);
+        gint start_pos = 0, end_pos = 0;
+        g_match_info_fetch_pos(mi, 0, &start_pos, &end_pos);
+        if (is_valid_release_year(y) && start_pos > 0) {
+          chosen_year = y;
+          chosen_cut_pos = start_pos;
+        }
+        g_match_info_next(mi, NULL);
+      }
+    }
+    if (mi)
+      g_match_info_free(mi);
+    g_regex_unref(re_bare);
   }
 
-  g_free(basename);
-  return (*title != NULL);
+  if (chosen_year > 0 && chosen_cut_pos > 0) {
+    *year = chosen_year;
+    gchar *title_part = g_strndup(clean_base, (gsize)chosen_cut_pos);
+    *title = utils_normalize_title(title_part);
+    g_free(title_part);
+  }
+
+  if (*title == NULL || strlen(*title) == 0) {
+    g_free(*title);
+    *title = utils_normalize_title(clean_base);
+  }
+
+  g_free(clean_base);
+  return (*title != NULL && strlen(*title) > 0);
+}
+
+gboolean scanner_parse_parent_folder_fallback(const gchar *file_path,
+                                              gchar **title, gint *year) {
+  *title = NULL;
+  *year = 0;
+  if (!file_path || !*file_path)
+    return FALSE;
+
+  gchar *parent = g_path_get_dirname(file_path);
+  gchar *dir_name = parent ? g_path_get_basename(parent) : NULL;
+  g_free(parent);
+  if (!dir_name || is_generic_library_dirname(dir_name)) {
+    g_free(dir_name);
+    return FALSE;
+  }
+
+  gboolean ok = scanner_parse_filename(dir_name, title, year);
+  g_free(dir_name);
+  return ok;
+}
+
+static gboolean extract_external_id_from_string(const gchar *text,
+                                                gboolean prefer_tv,
+                                                ExternalIdHint *out) {
+  if (!text || !*text || !out)
+    return FALSE;
+
+  GRegex *re_imdb = g_regex_new(
+      "(?:^|[^a-zA-Z0-9])(tt\\d{6,10})(?:$|[^0-9])", G_REGEX_CASELESS, 0, NULL);
+  GMatchInfo *mi = NULL;
+  if (g_regex_match(re_imdb, text, 0, &mi)) {
+    gchar *id = g_match_info_fetch(mi, 1);
+    out->kind = EXTERNAL_ID_IMDB;
+    out->imdb_id = g_ascii_strdown(id, -1);
+    g_free(id);
+    g_match_info_free(mi);
+    g_regex_unref(re_imdb);
+    return TRUE;
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_imdb);
+
+  GRegex *re_url = g_regex_new("themoviedb\\.org/(movie|tv)/(\\d+)",
+                               G_REGEX_CASELESS, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_url, text, 0, &mi)) {
+    gchar *tp = g_match_info_fetch(mi, 1);
+    gchar *ids = g_match_info_fetch(mi, 2);
+    gint id = atoi(ids);
+    if (id > 0) {
+      out->kind = (g_ascii_strcasecmp(tp, "tv") == 0) ? EXTERNAL_ID_TMDB_TV
+                                                      : EXTERNAL_ID_TMDB_MOVIE;
+      out->tmdb_id = id;
+      g_free(tp);
+      g_free(ids);
+      g_match_info_free(mi);
+      g_regex_unref(re_url);
+      return TRUE;
+    }
+    g_free(tp);
+    g_free(ids);
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_url);
+
+  GRegex *re_tag = g_regex_new(
+      "[\\{\\[\\(]tmdb(?:id)?[-:=](?:(movie|tv)[-:=])?(\\d+)[\\}\\]\\)]",
+      G_REGEX_CASELESS, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_tag, text, 0, &mi)) {
+    gchar *tp = g_match_info_fetch(mi, 1);
+    gchar *ids = g_match_info_fetch(mi, 2);
+    gint id = atoi(ids);
+    if (id > 0) {
+      gboolean is_tv =
+          (tp && *tp) ? (g_ascii_strcasecmp(tp, "tv") == 0) : prefer_tv;
+      out->kind = is_tv ? EXTERNAL_ID_TMDB_TV : EXTERNAL_ID_TMDB_MOVIE;
+      out->tmdb_id = id;
+      g_free(tp);
+      g_free(ids);
+      g_match_info_free(mi);
+      g_regex_unref(re_tag);
+      return TRUE;
+    }
+    g_free(tp);
+    g_free(ids);
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_tag);
+
+  GRegex *re_nfo = g_regex_new(
+      "<(?:tmdbid|uniqueid[^>]*type=[\"']tmdb[\"'][^>]*)>\\s*(\\d+)\\s*<",
+      G_REGEX_CASELESS, 0, NULL);
+  mi = NULL;
+  if (g_regex_match(re_nfo, text, 0, &mi)) {
+    gchar *ids = g_match_info_fetch(mi, 1);
+    gint id = atoi(ids);
+    g_free(ids);
+    if (id > 0) {
+      out->kind = prefer_tv ? EXTERNAL_ID_TMDB_TV : EXTERNAL_ID_TMDB_MOVIE;
+      out->tmdb_id = id;
+      g_match_info_free(mi);
+      g_regex_unref(re_nfo);
+      return TRUE;
+    }
+  }
+  if (mi)
+    g_match_info_free(mi);
+  g_regex_unref(re_nfo);
+
+  return FALSE;
+}
+
+static gboolean read_nfo_external_id(const gchar *nfo_path, gboolean prefer_tv,
+                                     ExternalIdHint *out) {
+  if (!nfo_path || !g_file_test(nfo_path, G_FILE_TEST_IS_REGULAR))
+    return FALSE;
+  gchar *contents = NULL;
+  gsize len = 0;
+  if (!g_file_get_contents(nfo_path, &contents, &len, NULL) || !contents) {
+    g_free(contents);
+    return FALSE;
+  }
+  if (len > 65536)
+    contents[65536] = '\0';
+  gboolean found = extract_external_id_from_string(contents, prefer_tv, out);
+  g_free(contents);
+  return found;
+}
+
+gboolean scanner_detect_external_id(const gchar *file_path, gboolean prefer_tv,
+                                    ExternalIdHint *out_hint) {
+  if (!out_hint)
+    return FALSE;
+  memset(out_hint, 0, sizeof(*out_hint));
+  if (!file_path || !*file_path)
+    return FALSE;
+
+  gchar *base = g_path_get_basename(file_path);
+  if (extract_external_id_from_string(base, prefer_tv, out_hint)) {
+    g_free(base);
+    return TRUE;
+  }
+
+  gchar *parent = g_path_get_dirname(file_path);
+  gchar *parent_name = parent ? g_path_get_basename(parent) : NULL;
+  if (parent_name && !is_generic_library_dirname(parent_name) &&
+      extract_external_id_from_string(parent_name, prefer_tv, out_hint)) {
+    g_free(parent_name);
+    g_free(parent);
+    g_free(base);
+    return TRUE;
+  }
+  g_free(parent_name);
+
+  gboolean found = FALSE;
+  if (g_file_test(file_path, G_FILE_TEST_IS_DIR)) {
+    gchar *nfo1 = g_build_filename(parent, "tvshow.nfo", NULL);
+    gchar *nfo2 = g_build_filename(file_path, "tvshow.nfo", NULL);
+    found = read_nfo_external_id(nfo1, TRUE, out_hint) ||
+            read_nfo_external_id(nfo2, TRUE, out_hint);
+    g_free(nfo1);
+    g_free(nfo2);
+  } else {
+    gchar *stem = g_strdup(base);
+    gchar *dot = strrchr(stem, '.');
+    if (dot && dot > stem)
+      *dot = '\0';
+    gchar *nfo_name = g_strdup_printf("%s.nfo", stem);
+    gchar *nfo1 = g_build_filename(parent, nfo_name, NULL);
+    gchar *nfo2 = g_build_filename(parent, "movie.nfo", NULL);
+    found = read_nfo_external_id(nfo1, prefer_tv, out_hint) ||
+            read_nfo_external_id(nfo2, prefer_tv, out_hint);
+    g_free(stem);
+    g_free(nfo_name);
+    g_free(nfo1);
+    g_free(nfo2);
+  }
+
+  g_free(parent);
+  g_free(base);
+  return found;
 }
 
 /* TV Series detection */
@@ -183,35 +475,13 @@ static gchar *derive_show_name_from_dirname(const gchar *dir_name) {
   if (!dir_name)
     return NULL;
 
-  gchar *show = utils_normalize_title(dir_name);
+  gchar *show = utils_clean_tmdb_query(dir_name);
   if (!show)
     return NULL;
 
-  /* Prefer the part before a release-group separator (after normalization). */
   char *sep = strstr(show, " - ");
   if (sep)
     *sep = '\0';
-
-  /* Remove common season markers embedded in folder names (e.g. "S01"). */
-  GRegex *re_sxx = g_regex_new("(?i)\\bS\\s*\\d{1,2}\\b", 0, 0, NULL);
-  gchar *tmp = g_regex_replace(re_sxx, show, -1, 0, "", 0, NULL);
-  g_regex_unref(re_sxx);
-  g_free(show);
-  show = tmp;
-
-  GRegex *re_season = g_regex_new("(?i)\\b(Season|Series)\\s*\\d+\\b", 0, 0,
-                                  NULL);
-  tmp = g_regex_replace(re_season, show, -1, 0, "", 0, NULL);
-  g_regex_unref(re_season);
-  g_free(show);
-  show = tmp;
-
-  /* Collapse repeated whitespace. */
-  GRegex *re_ws = g_regex_new("\\s{2,}", 0, 0, NULL);
-  tmp = g_regex_replace(re_ws, show, -1, 0, " ", 0, NULL);
-  g_regex_unref(re_ws);
-  g_free(show);
-  show = tmp;
 
   g_strstrip(show);
   return show;
@@ -361,7 +631,13 @@ static gint scan_directory_recursive(ReelApp *app, const gchar *path,
       if (is_season_directory(name, &season_num)) {
         /* Parent folder name is show name */
         gchar *parent = g_path_get_dirname(full_path);
-        gchar *show_name = g_path_get_basename(parent);
+        gchar *parent_base = g_path_get_basename(parent);
+        gchar *show_name = derive_show_name_from_dirname(parent_base);
+        if (!show_name || !*show_name) {
+          g_free(show_name);
+          show_name = g_strdup(parent_base);
+        }
+        g_free(parent_base);
         g_free(parent);
 
         added += scan_tv_season(app, full_path, season_num, show_name);
@@ -442,6 +718,23 @@ static gint scan_directory_recursive(ReelApp *app, const gchar *path,
       gchar *title = NULL;
       gint year = 0;
       scanner_parse_filename(name, &title, &year);
+
+      /* Parent folder fallback for generic/yearless filenames */
+      gchar *folder_title = NULL;
+      gint folder_year = 0;
+      if (scanner_parse_parent_folder_fallback(full_path, &folder_title,
+                                               &folder_year)) {
+        if (is_generic_video_filename(title)) {
+          g_free(title);
+          title = folder_title;
+          folder_title = NULL;
+          year = folder_year;
+        } else if (year == 0 && folder_year > 0 &&
+                   utils_title_similarity(title, folder_title) >= 0.5) {
+          year = folder_year;
+        }
+        g_free(folder_title);
+      }
 
       /* Create film entry */
       Film *film = film_new();
